@@ -19,8 +19,7 @@ import os
 import secretflow as sf
 
 DEFAULT_CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cluster_local.json")
-
-
+# 각 병원별 학습 실행
 def load_cluster_config(path=DEFAULT_CONFIG):
     with open(path, encoding="utf-8") as f:
         return json.load(f)

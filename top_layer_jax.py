@@ -12,19 +12,19 @@ mpc/train_spu_party.py가 이 함수를 SPU 디바이스 위에서 실행한다.
 import jax
 import jax.numpy as jnp
 
-
+# 시그모이드 계산
 def sigmoid_approx(logit: jnp.ndarray) -> jnp.ndarray:
     """σ(z) ≈ 0.5 + 0.197z − 0.004z³. MPC는 지수 함수를 싸게 계산하지 못해 3차 다항식으로 근사한다.
     |z| ≤ 4에서 실제 시그모이드와 가깝고, 출력 범위는 약 0.06~0.94다."""
     return 0.5 + 0.197 * logit - 0.004 * logit ** 3
 
-
+# 범위 자르기
 def _sigmoid_clip_z(logit):
     # σ̂의 기울기 0.197 − 0.012z²는 |z| ≈ 4.05 밖에서 음수가 되므로, 단조증가 구간 안으로 z를 먼저 자른다.
     # SPU에서 jnp.clip은 비교 연산으로 컴파일된다.
     return sigmoid_approx(jnp.clip(logit, -4.0, 4.0))
 
-
+# loss 값
 def _make_bce_logit_loss(sigma_hat):
     """BCE의 로짓 그래디언트 σ(z) − y에서 σ만 σ̂로 바꾼 손실.
 
@@ -33,16 +33,17 @@ def _make_bce_logit_loss(sigma_hat):
     """
     @jax.custom_vjp
     def core(logit, y):
-        return jnp.mean((sigma_hat(logit) - y) ** 2)
+        return jnp.mean((sigma_hat(logit) - y) ** 2) # mse 손실 값 - 모니터링 용
 
     def fwd(logit, y):
         pred = sigma_hat(logit)
-        return jnp.mean((pred - y) ** 2), (y, pred)
+        return jnp.mean((pred - y) ** 2), (y, pred) # mse 손실 값과 y,pred - 저장용
 
-    def bwd(res, g):
-        y, pred = res
-        return (g * (pred - y) / pred.shape[0], jnp.zeros_like(y))
+    def bwd(res, g): # 실제 가중치 없데이트 값 
+        y, pred = res # 위에서 나온 y,pred 값
+        return (g * (pred - y) / pred.shape[0], jnp.zeros_like(y)) # 손실 값과 배치 크기 , 라벨은 학습 대상은 아니지만 입력마다 넣어야 해서 넣음
 
+ 
     core.defvjp(fwd, bwd)
     return jax.value_and_grad(
         lambda logit_shares, y_shares: core(sum(logit_shares), sum(y_shares)),

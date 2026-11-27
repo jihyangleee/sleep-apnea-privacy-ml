@@ -5,16 +5,17 @@ loss는 bce_clip_z_dp 하나만 쓴다:
   노이즈는 세 병원이 각자 N(0, dp_sigma^2/3)을 뽑아 SPU에 넣고, SPU 안에서 그래디언트에
   더한 뒤에야 공개한다 (top_layer_jax._loss_and_noisy_grad_bce_clip_z).
 
-train_variant_spu.py와 같은 14개 피처 / 역할 분배를 쓰지만,
-한 프로세스가 전체 데이터를 읽고 메모리에서 나누는 대신:
+피처 16개를 세 병원이 나눠 갖는다 (A: SpO₂·심박 7개, B: 수면 4개, C: 인구통계·설문 5개).
 
   - 각 병원은 자기 PYU 안에서 자기 파일(mpc/hospital_data/{A,B,C}.csv)만 읽는다.
     표준화(StandardScaler)도 열 단위라 각자 로컬에서 한다.
   - 라벨은 병원 B(hospital1)만 갖는다. y_pyu.to(spu)가 곧 비밀분산이므로
-    additive_split을 손으로 할 필요가 없다.
+    따로 조각을 나눌 필요가 없다.
+  - bias는 병원 A(hospital0)만 갖는다. 라벨·bias를 갖는 병원은 cluster_local.json의
+    label_holder, bias_holder로 정한다.
   - 가중치와 Adam 상태는 각 병원 PYU 안에만 있다. grad_i는 SPU에서 병원 i에게만
-    공개되고(grads_spu[i].to(pyus[i])), 업데이트도 병원 i 안에서 끝난다 --
-    train_variant_spu.py처럼 sf.reveal로 드라이버에 모으지 않는다.
+    공개되고(grads_spu[i].to(pyus[i])), 업데이트도 병원 i 안에서 끝난다.
+    sf.reveal로 드라이버에 모으지 않는다.
   - 테스트 정확도도 SPU 안에서 계산해 정확도 스칼라만 공개한다.
 
 공개되는 값: 행 개수 n(PSI 이후 공개 메타데이터로 가정), 배치 인덱스(공개 시드),
@@ -63,7 +64,8 @@ def _load_features(role, data_dir):
     return df.values.astype(np.float32), list(df.columns)
 
 
-def _standardize(X_raw, names, idx_train):
+# 표준화 작업
+def _standardize(X_raw, names, idx_train): 
     """(표준화된 X, 표준화 메타데이터). 평균·표준편차는 학습 행으로만 계산해 test 정보가 섞이지 않게 한다.
     메타데이터는 체크포인트에 같이 저장해 추론 때 같은 변환을 쓴다."""
     scaler = StandardScaler().fit(X_raw[idx_train])
@@ -71,7 +73,7 @@ def _standardize(X_raw, names, idx_train):
     meta = {"feature_names": names, "scaler_mean": scaler.mean_, "scaler_scale": scaler.scale_}
     return X, meta
 
-
+# 0 혹은 1 -> 라벨 값 - AHI >=15
 def _load_label(role, data_dir):
     df = pd.read_csv(os.path.join(data_dir, f"{role}.csv"), index_col="nsrrid")
     return (df[SHHS_LABEL].values >= AHI_THRESHOLD).astype(np.float32)
@@ -80,15 +82,15 @@ def _load_label(role, data_dir):
 def _num_rows(X):
     return int(X.shape[0])
 
-
+# 초기화
 def _init_state(X, has_bias, seed):
     # nn.Linear(n_i, 1, bias=False)의 기본 초기화와 같은 분포: U(-1/sqrt(n_i), 1/sqrt(n_i))
     rng = np.random.default_rng(seed)
-    n_feat = X.shape[1]
+    n_feat = X.shape[1] # 병원 수 (열 값) , 행은 환자 수 
     bound = 1.0 / np.sqrt(n_feat)
     params = {"w": rng.uniform(-bound, bound, size=(n_feat, 1)).astype(np.float32)}
     if has_bias:
-        params["b"] = np.zeros((1,), dtype=np.float32) # 해당 bias는 병원 b만 가짐 
+        params["b"] = np.zeros((1,), dtype=np.float32)  # bias_holder(기본: 병원 A, hospital0)만 가짐
     return {
         "params": params,
         "m": {k: np.zeros_like(v) for k, v in params.items()}, # Adam Optimizer가 지금까지 gradient가 어떤 방향으로 어느정도 움직였는지
@@ -96,10 +98,10 @@ def _init_state(X, has_bias, seed):
         "t": 0,
     }
 
-
+# 각 병원의 부분 값을 구하는 것
 def _logit_share(state, X, idx): # 로짓 조각을 계산하는 함수 
     out = X[idx] @ state["params"]["w"] # 한 배치당 256명의 사람들이 있음
-    if "b" in state["params"]: # 병원 b 에서만 bias를 더함 
+    if "b" in state["params"]:  # bias_holder(기본: 병원 A)만 bias를 더함
         out = out + state["params"]["b"]
     return jnp.array(out.astype(np.float32))# SPU로 보낼 수 있는 JAX 배열로 바꿈
 
@@ -107,7 +109,7 @@ def _logit_share(state, X, idx): # 로짓 조각을 계산하는 함수
 def _batch_label(y, idx):
     return jnp.array(y[idx][:, None])
 
-
+# DP noise를 나눠서 넣기
 def _noise_share(shape, sigma):
     return jnp.array(np.random.normal(0.0, sigma, size=shape).astype(np.float32))
 
@@ -115,11 +117,11 @@ def _noise_share(shape, sigma):
 def _adam_step(state, X, idx, grad_logit, lr, beta1=0.9, beta2=0.999, eps=1e-8):
     """torch.optim.Adam 기본값과 같은 업데이트. grad_logit = dL/d(logit_share_i), (B, 1)."""
     g = np.asarray(grad_logit, dtype=np.float32) # grad_logit은 환자마다 로짓을 얼마나 바꿔야 하는지 이다. 
-    grads = {"w": X[idx].T @ g} # 그  피처값 (5x256)@(256x1)  그 환자의 로짓 그래디언트 
+    grads = {"w": X[idx].T @ g}  # (피처 수 n_i × 배치) @ (배치 × 1) → 자기 가중치의 그래디언트
     if "b" in state["params"]:
         grads["b"] = g.sum(axis=0)
 
-    t = state["t"] + 1
+    t = state["t"] + 1 # 업데이트 한 수 
     params, m, v = {}, {}, {}
     for k, p in state["params"].items():
         m[k] = beta1 * state["m"][k] + (1 - beta1) * grads[k] # gradient 이동 평균(방향 부드럽게 함) 
@@ -177,17 +179,17 @@ def run(self_party, config, n_epochs, batch_size, max_batches_per_epoch, dp_sigm
 
     print(f"[{self_party}] SecretFlow 프로덕션 모드 초기화 (ABY3, {n_parties}자)", flush=True)
     for p in party_names:
-        c = config["parties"][p]
+        c = config["parties"][p] 
         print(f"  {p} (role {c['role']}): sf={c['host']}:{c['sf_port']}  spu={c['host']}:{c['spu_port']}")
-    spu, pyus = init_party(self_party, config)
+    spu, pyus = init_party(self_party, config) ## 병원 초기화  (spu_cluster.py 호출)
     print(f"[{self_party}] loss_type={LOSS_TYPE}, dp_sigma={dp_sigma}"
           + ("" if reveal_loss else "  (loss 비공개)"), flush=True)
 
     # 1) 각자 자기 파일만 로드
     loaded = [pyus[i](_load_features, num_returns=2)(roles[i], data_dir) for i in range(n_parties)]
-    X_raw = [x for x, _ in loaded]
-    names = [m for _, m in loaded]
-    y = pyus[label_idx](_load_label)(roles[label_idx], data_dir)
+    X_raw = [x for x, _ in loaded] # 데이터
+    names = [m for _, m in loaded] # 병원 이름 
+    y = pyus[label_idx](_load_label)(roles[label_idx], data_dir) # 라벨값
 
     # 행 개수는 공개 메타데이터 -- 세 병원이 같은 환자 집합을 같은 순서로 갖는지 확인
     n_rows = sf.reveal([pyus[i](_num_rows)(X_raw[i]) for i in range(n_parties)])
@@ -196,7 +198,7 @@ def run(self_party, config, n_epochs, batch_size, max_batches_per_epoch, dp_sigm
     if n_folds:
         # 교차검증: 공개 시드로 행 번호만 나눈다. 라벨을 쓰는 stratified 분할은 병원 B 외에는 할 수 없다.
         splits = list(KFold(n_splits=n_folds, shuffle=True, random_state=42).split(np.arange(n)))
-        idx_train, idx_test = splits[fold]
+        idx_train, idx_test = splits[fold] # 8:2 로 분할
         print(f"[data] n={n}, fold {fold+1}/{n_folds}, train={len(idx_train)}, test={len(idx_test)}", flush=True)
     else:
         idx_train, idx_test = train_test_split(np.arange(n), test_size=0.2, random_state=42)
@@ -218,7 +220,7 @@ def run(self_party, config, n_epochs, batch_size, max_batches_per_epoch, dp_sigm
         y_test = pyus[label_idx](_batch_label)(y, idx_test).to(spu)
         return float(sf.reveal(spu(_spu_accuracy)(test_logits, y_test)))
 
-    def save_checkpoints(epoch, test_acc):
+    def save_checkpoints(epoch, test_acc): # 가중치와 평균 및 표준편차 
         """평가할 때마다 덮어쓴다. 학습을 중간에 멈춰도 마지막 평가 시점의 가중치가 남는다.
         세 프로세스가 같은 에폭에서 같이 호출하고, 각 병원은 자기 파일만 쓴다."""
         saved = []
@@ -246,13 +248,17 @@ def run(self_party, config, n_epochs, batch_size, max_batches_per_epoch, dp_sigm
             idx = perm[start:start + batch_size]
             if len(idx) < batch_size:
                 break
-
+            # 각 부분 logit 값
             logit_spu = [pyus[i](_logit_share)(states[i], X[i], idx).to(spu) for i in range(n_parties)]
+
+            # 라벨 값
             y_spu = pyus[label_idx](_batch_label)(y, idx).to(spu)
 
             # 각 병원이 N(0, dp_sigma^2/3)을 로컬에서 뽑는다. 합은 SPU 안에서만 만들어진다.
+            # dp noise 값
             noise_spu = [pyus[i](_noise_share)((batch_size, 1), per_party_sigma).to(spu)
                          for i in range(n_parties)]
+            # spu 연산 
             outs = spu(
                 _spu_step,
                 num_returns_policy=SPUCompilerNumReturnsPolicy.FROM_USER,
